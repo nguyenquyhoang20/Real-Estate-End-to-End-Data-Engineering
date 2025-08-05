@@ -1,0 +1,194 @@
+version: '3'
+
+# Template chung cho Spark services để tránh lặp lại cấu hình
+# Sử dụng YAML anchor (&) và merge (<<:) để tái sử dụng config
+x-spark-common: &spark-common
+  image: bitnami/spark:3.5.0        # Official Spark image từ Bitnami
+  volumes:
+    - ./jobs:/opt/bitnami/spark/jobs # Mount thư mục jobs từ local vào container
+  networks:
+    - datamasterylab                 # Kết nối vào custom network
+
+services:
+  # ============================================================================
+  # ZOOKEEPER - Coordination service cho Kafka cluster
+  # ============================================================================
+  zk:
+    image: confluentinc/cp-zookeeper:7.5.0  # Confluent Zookeeper image
+    hostname: zk                            # Hostname trong Docker network
+    container_name: zk                      # Tên container
+    ports:
+      - "2181:2181"                         # Expose Zookeeper port ra ngoài
+    environment:
+      # Port mà Zookeeper lắng nghe client connections
+      ZOOKEEPER_CLIENT_PORT: 2181
+      # Đơn vị thời gian cơ bản (milliseconds) cho Zookeeper heartbeat
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      # Kiểm tra health bằng cách gửi 'ruok' command
+      test: [ 'CMD', 'bash', '-c', "echo 'ruok' | nc localhost 2181" ]
+      interval: 10s    # Kiểm tra mỗi 10 giây
+      timeout: 5s      # Timeout sau 5 giây
+      retries: 5       # Thử lại 5 lần trước khi coi là unhealthy
+    networks:
+      - datamasterylab
+
+  # ============================================================================
+  # KAFKA BROKER - Message streaming platform
+  # ============================================================================
+  kafka-broker:
+    image: confluentinc/cp-server:7.5.0     # Confluent Server (enterprise Kafka)
+    hostname: kafka-broker                  # Hostname trong network
+    container_name: kafka-broker
+    depends_on:
+      zk:
+        condition: service_healthy          # Chờ Zookeeper healthy trước khi start
+    ports:
+      - "9092:9092"                         # Kafka port cho external connections
+      - "9101:9101"                         # JMX port cho monitoring
+    environment:
+      # ID duy nhất của broker trong cluster
+      KAFKA_BROKER_ID: 1
+      # Zookeeper connection string
+      KAFKA_ZOOKEEPER_CONNECT: 'zk:2181'
+
+      # Security protocol mapping cho các listeners
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      # Listeners để advertise cho clients (internal và external)
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker:29092,PLAINTEXT_HOST://localhost:9092
+
+      # Confluent metrics reporter
+      KAFKA_METRIC_REPORTERS: io.confluent.metrics.reporter.ConfluentMetricsReporter
+
+      # Replication factors (set = 1 vì chỉ có 1 broker)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_LICENSE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_BALANCER_TOPIC_REPLICATION_FACTOR: 1
+
+      # Transaction log settings
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+
+      # Consumer group rebalance delay
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      # JMX settings cho monitoring
+      KAFKA_JMX_PORT: 9101
+      KAFKA_JMX_HOSTNAME: localhost
+
+      # Confluent metrics settings
+      CONFLUENT_METRICS_REPORTER_BOOTSTRAP_SERVERS: kafka-broker:29092
+      CONFLUENT_METRICS_REPORTER_TOPIC_REPLICAS: 1
+      CONFLUENT_METRICS_ENABLE: 'false'           # Disable metrics để giảm overhead
+      CONFLUENT_SUPPORT_CUSTOMER_ID: 'anonymous'
+    networks:
+      - datamasterylab
+    healthcheck:
+      # Kiểm tra Kafka port availability
+      test: [ "CMD", "bash", "-c", 'nc -z localhost 9092' ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================================================
+  # CONTROL CENTER - Confluent web UI để quản lý Kafka
+  # ============================================================================
+  control-center:
+    image: confluentinc/cp-enterprise-control-center:7.5.0  # Confluent Control Center
+    hostname: control-center
+    container_name: control-center
+    depends_on:
+      kafka-broker:
+        condition: service_healthy          # Chờ Kafka healthy
+    ports:
+      - "9021:9021"                         # Web UI port
+    environment:
+      # Kafka bootstrap servers
+      CONTROL_CENTER_BOOTSTRAP_SERVERS: 'kafka-broker:29092'
+
+      # Replication settings cho Control Center internal topics
+      CONTROL_CENTER_REPLICATION_FACTOR: 1
+      CONTROL_CENTER_INTERNAL_TOPICS_PARTITIONS: 1
+      CONTROL_CENTER_MONITORING_INTERCEPTOR_TOPIC_PARTITIONS: 1
+
+      # Confluent metrics settings
+      CONFLUENT_METRICS_TOPIC_REPLICATION: 1
+      CONFLUENT_METRICS_ENABLE: 'false'
+
+      # Web server port
+      PORT: 9021
+    healthcheck:
+      # Kiểm tra web UI health endpoint
+      test: [ "CMD", "curl", "-f", "http://localhost:9021/health" ]
+      interval: 30s    # Kiểm tra ít thường xuyên hơn vì web UI start chậm
+      timeout: 10s
+      retries: 5
+    networks:
+      - datamasterylab
+
+  # ============================================================================
+  # SPARK MASTER - Cluster manager cho Spark
+  # ============================================================================
+  spark-master:
+    <<: *spark-common                       # Inherit từ template spark-common
+    # Command để start Spark Master
+    command: bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "9090:8080"                         # Spark Master Web UI
+      - "7077:7077"                         # Spark Master port cho workers
+
+  # ============================================================================
+  # SPARK WORKERS - Compute nodes trong Spark cluster
+  # ============================================================================
+
+  # Template cho Spark Worker để tái sử dụng
+  spark-worker: &spark-worker-image
+    <<: *spark-common                       # Inherit từ spark-common template
+    # Command để start Worker và connect tới Master
+    command: bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      - spark-master                        # Phải có Master trước
+    environment:
+      SPARK_MODE: worker                    # Chạy ở worker mode
+      SPARK_WORKER_CORES: 2                 # Số CPU cores cho worker
+      SPARK_WORKER_MEMORY: 1g               # RAM allocation cho worker
+      SPARK_MASTER_URL: spark://spark-master:7077  # URL của Master
+
+  # Worker thứ 2 - inherit từ template trên
+  spark-worker-2:
+    <<: *spark-worker-image
+
+  # Worker thứ 3 - inherit từ template trên
+  spark-worker-3:
+    <<: *spark-worker-image
+
+  # Tổng cộng: 1 Master + 3 Workers = 4 node Spark cluster
+
+  # ============================================================================
+  # CASSANDRA - NoSQL database cho big data
+  # ============================================================================
+  cassandra_db:
+    image: cassandra:latest                 # Official Cassandra image
+    container_name: cassandra
+    hostname: cassandra                     # Hostname để các service khác connect
+    ports:
+      - "9042:9042"                         # CQL native transport port
+    environment:
+      # JVM heap size settings (quan trọng cho performance)
+      - MAX_HEAP_SIZE=512M                  # Maximum heap size
+      - HEAP_NEWSIZE=100M                   # Young generation heap size
+
+      # Authentication credentials (default)
+      - CASSANDRA_USERNAME=cassandra
+      - CASSANDRA_PASSWORD=cassandra
+    networks:
+      - datamasterylab
+
+# ============================================================================
+# NETWORKS - Custom network để các containers communicate
+# ============================================================================
+networks:
+  datamasterylab:
+    # Sử dụng bridge driver (default)
+    # Tất cả containers trong network này có thể communicate với nhau
+    # Sử dụng container names làm hostnames
